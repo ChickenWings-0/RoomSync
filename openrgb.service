@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenRGB SDK Server
+Documentation=https://openrgb.org
+
+[Service]
+Type=simple
+# Wait 15s for i2c-piix4 / i2c-dev kernel modules to finish loading
+ExecStartPre=/bin/sleep 15
+ExecStart=/home/chickenwings/OpenRGB/AppRun --server
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

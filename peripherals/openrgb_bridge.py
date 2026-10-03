@@ -18,6 +18,29 @@ PUSH_HZ = settings.general.tick_hz
 # leave us silently painting nothing (we only write on change otherwise).
 KEEPALIVE_INTERVAL = 2.0
 
+# How often to ask the server for its device count. This is the ONLY traffic
+# on the socket that ever reads a reply, so it is doing three jobs at once:
+#
+#   1. Discovery. OpenRGB accepts SDK connections before its hardware
+#      detection has finished, so a client that connects during boot is handed
+#      an empty device list. `OpenRGBClient.set_color` is `for device in
+#      self.devices`, which on an empty list is a silent no-op -- no bytes, no
+#      exception -- and openrgb-python only processes the server's
+#      DEVICE_LIST_UPDATED notification inside `read()`, which a write-only
+#      client never calls. Left alone, the bridge paints nothing forever and
+#      reports "connected" the whole time.
+#   2. Rescans. The same mechanism picks up a rescan or a hot-plugged device.
+#   3. Liveness. A write-only socket never learns the server went away; the
+#      count request does, because it waits for an answer.
+DEVICE_POLL_INTERVAL = 1.0
+
+# Mode preference for every device, first match wins. `Direct` is the SDK's
+# unbuffered per-LED path and the only one that keeps up with a 30 Hz stream;
+# `Custom`/`Static` are the per-LED fallbacks on controllers without it. A
+# device left in a hardware effect (Rainbow, Breathing, ...) ignores
+# UpdateLEDs entirely, so this is not cosmetic.
+PREFERRED_MODES = ("direct", "custom", "static")
+
 # Reconnect backoff after the OpenRGB server goes away.
 RECONNECT_DELAYS = (1.0, 2.0, 5.0)
 RECONNECT_DELAY_MAX = 10.0
@@ -51,6 +74,8 @@ class OpenRGBBridge:
         self._target_color: Tuple[int, int, int] = (0, 0, 0)
         self._last_written_color: Optional[Tuple[int, int, int]] = None
         self._last_write_ts = 0.0
+        self._last_poll_ts = 0.0
+        self._device_count = 0
         self._stopped = False
 
         # Diagnostics
@@ -75,6 +100,7 @@ class OpenRGBBridge:
     def status(self) -> dict:
         return {
             "connected": self._connected,
+            "devices": self._device_count,
             "push_hz": PUSH_HZ,
             "pushes": self._pushes,
             "latency_ms": round(self._last_latency * 1000.0, 2),
@@ -97,11 +123,22 @@ class OpenRGBBridge:
             self._last_error = None
             # Force a repaint: we know nothing about the device state now.
             self._last_written_color = None
-            logger.info(
-                "Connected to OpenRGB server",
-                devices=len(self._client.devices),
-                push_hz=PUSH_HZ,
+            self._device_count = await loop.run_in_executor(
+                self._thread_pool, self._prepare_devices_blocking
             )
+            self._last_poll_ts = time.monotonic()
+            if self._device_count:
+                logger.info(
+                    "Connected to OpenRGB server",
+                    devices=self._device_count,
+                    push_hz=PUSH_HZ,
+                )
+            else:
+                logger.warning(
+                    "Connected to OpenRGB server but it reports no devices yet "
+                    "-- polling until detection finishes",
+                    poll_s=DEVICE_POLL_INTERVAL,
+                )
             return True
         except Exception as e:
             self._client = None
@@ -109,9 +146,58 @@ class OpenRGBBridge:
             self._last_error = str(e)
             return False
 
+    def _prepare_devices_blocking(self) -> int:
+        """Put every device into a per-LED mode. Returns the device count.
+
+        Runs on the executor thread. Called after connect and again whenever
+        the device count changes, because a freshly detected device comes up in
+        whatever mode its firmware defaults to.
+        """
+        client = self._client
+        if client is None:
+            return 0
+        for device in client.devices:
+            if device is None:
+                continue
+            try:
+                active = device.modes[device.active_mode]
+                if active.name.lower() in PREFERRED_MODES:
+                    continue
+                names = {m.name.lower(): m for m in device.modes}
+                wanted = next((names[n] for n in PREFERRED_MODES if n in names), None)
+                if wanted is None:
+                    logger.warning("OpenRGB device has no per-LED mode; it will not follow",
+                                   device=device.name,
+                                   modes=[m.name for m in device.modes])
+                    continue
+                device.set_mode(wanted)
+                logger.info("OpenRGB device switched to per-LED mode",
+                            device=device.name, mode=wanted.name, was=active.name)
+            except Exception as e:
+                # One stubborn controller must not cost the others their mode.
+                logger.warning("Could not set OpenRGB device mode",
+                               device=getattr(device, "name", "?"), error=str(e))
+        return sum(1 for d in client.devices if d is not None)
+
+    def _poll_devices_blocking(self) -> int:
+        """Ask the server how many devices it has. Returns the count.
+
+        Runs on the executor thread. This is a round-trip, so it raises
+        OpenRGBDisconnected on a dead server, and openrgb-python's own callback
+        re-fetches every device when the count differs from what it holds.
+        """
+        self._client.comms.requestDeviceNum()
+        return sum(1 for d in self._client.devices if d is not None)
+
     def _write_blocking(self, rgb: Tuple[int, int, int]):
-        """Runs on the dedicated executor thread. Raises so the loop can react."""
-        self._client.set_color(RGBColor(*rgb))
+        """Runs on the dedicated executor thread. Raises so the loop can react.
+
+        fast=True: openrgb-python otherwise follows every UpdateLEDs with a
+        full REQUEST_CONTROLLER_DATA round-trip per device to refresh its
+        mirror of the LED state -- at 30 Hz, on a stream that never reads that
+        mirror. The device poll above is the one read we actually want.
+        """
+        self._client.set_color(RGBColor(*rgb), fast=True)
 
     # ── Push loop ──────────────────────────────────────────────────────────────
 
@@ -148,11 +234,39 @@ class OpenRGBBridge:
 
             cycle_start = time.monotonic()
 
+            # ── Device poll: discovery, rescan pickup and liveness in one ──
+            if (cycle_start - self._last_poll_ts) >= DEVICE_POLL_INTERVAL:
+                try:
+                    count = await loop.run_in_executor(
+                        self._thread_pool, self._poll_devices_blocking
+                    )
+                except Exception as e:
+                    logger.error("OpenRGB server stopped answering — reconnecting",
+                                 error=str(e))
+                    self._client = None
+                    self._connected = False
+                    self._last_error = str(e)
+                    self._last_written_color = None
+                    self._device_count = 0
+                    continue
+                self._last_poll_ts = time.monotonic()
+                if count != self._device_count:
+                    count = await loop.run_in_executor(
+                        self._thread_pool, self._prepare_devices_blocking
+                    )
+                    logger.info("OpenRGB device list changed",
+                                devices=count, was=self._device_count)
+                    self._device_count = count
+                    # New hardware knows nothing of the current colour.
+                    self._last_written_color = None
+
             # Freshest colour, sampled immediately before the write.
             target = self._target_color
             stale = (cycle_start - self._last_write_ts) >= KEEPALIVE_INTERVAL
 
-            if target != self._last_written_color or stale:
+            # No devices means set_color would be a no-op that costs a thread
+            # hop; skip it, and keep skipping until the poll finds hardware.
+            if self._device_count and (target != self._last_written_color or stale):
                 started = time.monotonic()
                 try:
                     await loop.run_in_executor(
@@ -167,6 +281,7 @@ class OpenRGBBridge:
                     self._connected = False
                     self._last_error = str(e)
                     self._last_written_color = None
+                    self._device_count = 0
                     continue
 
                 latency = time.monotonic() - started
@@ -225,6 +340,7 @@ class OpenRGBBridge:
             logger.error("Failed to push color to OpenRGB", error=str(e))
             self._client = None
             self._connected = False
+            self._device_count = 0
 
     async def stop(self):
         """Stop the push loop, disconnect the client, release the thread.

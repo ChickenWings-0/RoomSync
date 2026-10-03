@@ -57,6 +57,11 @@ def _windows_loopback():
     return WasapiLoopback
 
 
+def _linux_loopback():
+    from .linux import SoundcardLoopback
+    return SoundcardLoopback
+
+
 def _mss_screen():
     from .windows import MssCapture
     return MssCapture
@@ -69,12 +74,11 @@ def _mss_screen():
 # at app startup.
 _TRUE: Callable[[], bool] = lambda: True
 _WINDOWS: Callable[[], bool] = lambda: sys.platform.startswith("win")
+_LINUX: Callable[[], bool] = lambda: sys.platform.startswith("linux")
 
 _AUDIO_BACKENDS: List[Tuple[Callable, Callable[[], bool]]] = [
     (_windows_loopback, _WINDOWS),
-    # PipeWire / PulseAudio monitor source goes here, above or below the
-    # Windows row as appropriate — the predicate keeps them from being tried on
-    # the wrong platform, so ordering between platforms never matters.
+    (_linux_loopback, _LINUX),
 ]
 
 _SCREEN_BACKENDS: List[Tuple[Callable, Callable[[], bool]]] = [

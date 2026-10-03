@@ -1,0 +1,15 @@
+[Unit]
+Description=RoomSync Background Service
+Requires=openrgb.service
+After=pipewire.service openrgb.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/chickenwings/RoomSync
+ExecStart=/home/chickenwings/RoomSync/.venv/bin/python3 /home/chickenwings/RoomSync/main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
