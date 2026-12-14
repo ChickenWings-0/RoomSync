@@ -1,7 +1,10 @@
 [Unit]
 Description=RoomSync Background Service
-Requires=openrgb.service
-After=pipewire.service openrgb.service
+# Wants, not Requires: the OpenRGB bridge already reconnects on its own, and a
+# Requires here would also pull openrgb.service in at boot (see that unit).
+Wants=openrgb.service
+After=pipewire.service openrgb.service graphical-session.target
+# The tray needs the display, which only exists once the session is up.
 PartOf=graphical-session.target
 
 [Service]
@@ -12,4 +15,4 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

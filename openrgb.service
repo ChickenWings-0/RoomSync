@@ -1,6 +1,14 @@
 [Unit]
 Description=OpenRGB SDK Server
 Documentation=https://openrgb.org
+# Start with the desktop session, not at boot. The motherboard (MSI Mystic
+# Light) and mouse RGB are USB HID devices, and 60-openrgb.rules grants
+# /dev/hidraw* access only through TAG+="uaccess", an ACL logind applies when
+# the user logs in at the seat. With linger on, a default.target unit runs its
+# one-shot detection before that ACL exists, finds no HID devices, and never
+# looks again.
+After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -11,4 +19,4 @@ Restart=on-failure
 RestartSec=10
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
